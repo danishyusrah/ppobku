@@ -1,0 +1,103 @@
+<?php
+
+namespace App\Controllers;
+
+use App\Models\TransactionModel;
+use App\Models\UserModel;
+use CodeIgniter\Controller;
+use CodeIgniter\API\ResponseTrait;
+
+class DigiflazzWebhookController extends Controller
+{
+    use ResponseTrait;
+
+    public function handle()
+    {
+        $webhookSecret = env('digiflazz.webhookSecret');
+        
+        // 1. Verifikasi Signature
+        $headerSignature = $this->request->getHeaderLine('X-Digiflazz-Signature');
+        $payload = $this->request->getBody();
+        $generatedSignature = hash_hmac('sha1', $payload, $webhookSecret);
+
+        if ($headerSignature !== $generatedSignature) {
+            log_message('error', 'Digiflazz Webhook: Invalid signature.');
+            return $this->failUnauthorized('Invalid signature');
+        }
+
+        // 2. Proses Data Webhook
+        $data = json_decode($payload, true);
+
+        if (json_last_error() !== JSON_ERROR_NONE || !isset($data['data'])) {
+            log_message('error', 'Digiflazz Webhook: Invalid JSON payload.');
+            return $this->failBadRequest('Invalid JSON payload');
+        }
+
+        $transactionData = $data['data'];
+        $refId = $transactionData['ref_id']; // Ini adalah order_id kita
+        $status = $transactionData['status'];
+        $message = $transactionData['message'];
+
+        log_message('info', "Digiflazz Webhook received for ref_id: {$refId}, status: {$status}");
+
+        $transactionModel = new TransactionModel();
+        $transaction = $transactionModel->where('order_id', $refId)->first();
+
+        if (!$transaction) {
+            log_message('error', "Digiflazz Webhook: Transaction with order_id {$refId} not found.");
+            return $this->failNotFound('Transaction not found');
+        }
+
+        // Hindari update jika status sudah final
+        if (in_array($transaction->status, ['completed', 'failed', 'refunded'])) {
+            log_message('info', "Digiflazz Webhook: Transaction {$refId} already has final status, ignoring update.");
+            return $this->respond('OK');
+        }
+
+        // 3. Update Status Transaksi di Database
+        $updateData = [
+            'notes' => $message,
+            'provider_details' => json_encode($transactionData) // Simpan detail lengkap
+        ];
+
+        if ($status === 'Sukses') {
+            $updateData['status'] = 'completed';
+        } elseif ($status === 'Gagal') {
+            $updateData['status'] = 'failed';
+            
+            // Lakukan proses refund jika transaksi gagal
+            $this->refundBalance($transaction, $message);
+        }
+        // Jika statusnya 'Pending', kita tidak melakukan apa-apa, biarkan status 'processing'.
+
+        if (isset($updateData['status'])) {
+            $transactionModel->update($transaction->id, $updateData);
+            send_notification_email($transaction->id); // Kirim email notifikasi final
+        }
+
+        return $this->respond('OK');
+    }
+
+    private function refundBalance(object $transaction, string $reason)
+    {
+        // Fungsi ini sengaja dibuat ulang di sini agar controller ini mandiri
+        $userModel = new UserModel();
+        $transactionModel = new TransactionModel();
+        
+        $user = $userModel->find($transaction->user_id);
+        if (!$user) {
+            log_message('critical', "Refund failed: User for Order ID {$transaction->order_id} not found.");
+            return;
+        }
+
+        // Kembalikan dana hanya jika belum di-refund
+        if ($transaction->status !== 'refunded') {
+            $userModel->updateBalance($user->id, (float)$transaction->total_price);
+            $transactionModel->update($transaction->id, [
+                'status' => 'refunded',
+                'notes'  => 'Transaksi Gagal via Webhook: ' . $reason
+            ]);
+            log_message('info', "Refund successful via Webhook for user ID {$user->id}. Amount: {$transaction->total_price}.");
+        }
+    }
+}
